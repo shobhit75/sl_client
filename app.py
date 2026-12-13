@@ -5,12 +5,15 @@ Run with:  streamlit run app.py
 from __future__ import annotations
 
 import os
+from datetime import datetime
 from typing import Callable
+from zoneinfo import ZoneInfo, available_timezones
 
 import pandas as pd
 import streamlit as st
 
 import db
+import mailer
 import metrics
 import services
 from services import Auth, ServiceError
@@ -56,8 +59,22 @@ def _bootstrap_from_settings() -> None:
             st.error(exc.message)
 
 
+@st.cache_resource
+def _start_mail() -> bool:
+    """Configure mail automation once per process and start its background scheduler."""
+    try:
+        mailer.configure(_setting("MAIL_ENCRYPTION_KEY"), int(_setting("MAIL_MAX_ATTEMPTS") or 5))
+    except ValueError as exc:
+        st.error(str(exc))
+        return False
+    if mailer.is_configured() and (_setting("MAIL_SCHEDULER_ENABLED") or "true").lower() != "false":
+        mailer.start_scheduler(int(_setting("MAIL_SCHEDULER_INTERVAL_SECONDS") or 30))
+    return mailer.is_configured()
+
+
 _init()
 _bootstrap_from_settings()
+_start_mail()
 
 
 # --------------------------------------------------------------------------
@@ -400,6 +417,75 @@ def team_tab(auth: Auth) -> None:
                                                        role=role), "Team member added.")
 
 
+def mail_tab(auth: Auth) -> None:
+    account = services.get_mail_account(auth)
+    if not account["configured"]:
+        st.warning("The server has no MAIL_ENCRYPTION_KEY, so Gmail cannot be connected yet.")
+    left, right = st.columns([3, 2], gap="large")
+
+    with right:
+        with st.container(border=True):
+            st.subheader("Gmail sender")
+            if account["connected"]:
+                st.success(f"Connected as {account['email']}")
+                if st.button("Disconnect Gmail"):
+                    attempt(lambda: services.disconnect_mail_account(auth), "Gmail disconnected.")
+            st.caption("Use a Google app password (requires 2-step verification). It is encrypted before it is stored.")
+            with st.form("connect_gmail", clear_on_submit=True):
+                address = st.text_input("Gmail address")
+                password = st.text_input("App password", type="password")
+                if st.form_submit_button("Update" if account["connected"] else "Connect", type="primary",
+                                         disabled=not account["configured"]):
+                    attempt(lambda: services.connect_mail_account(auth, email=address, app_password=password),
+                            "Gmail connected.")
+
+        with st.container(border=True):
+            st.subheader("Schedule an email")
+            with st.form("new_schedule", clear_on_submit=True):
+                recipients = st.text_input("Recipients", placeholder="a@example.com, b@example.com")
+                subject = st.text_input("Subject")
+                body = st.text_area("Message", height=140)
+                zone = st.selectbox("Time zone", sorted(available_timezones()),
+                                    index=sorted(available_timezones()).index("UTC"))
+                day = st.date_input("Send on")
+                moment = st.time_input("Send at")
+                repeat = st.selectbox("Repeat", mailer.RECURRENCES, format_func=lambda r: "One time" if r == "none" else r.title())
+                ends = st.date_input("Stop repeating after (optional)", value=None)
+                if st.form_submit_button("Schedule email", type="primary", disabled=not account["connected"]):
+                    tz = ZoneInfo(zone)
+                    first = datetime.combine(day, moment, tzinfo=tz)
+                    last = datetime.combine(ends, moment, tzinfo=tz) if ends and repeat != "none" else None
+                    attempt(lambda: services.create_mail_schedule(
+                        auth, subject=subject, body=body, recipients=recipients, scheduled_at=first,
+                        recurrence=repeat, recurrence_ends_at=last), "Email scheduled.")
+            if not account["connected"]:
+                st.caption("Connect Gmail above to enable scheduling.")
+
+    with left:
+        schedules = services.list_mail_schedules(auth)
+        st.subheader("Scheduled mail")
+        if not schedules:
+            st.info("No scheduled mail yet.")
+        for item in schedules:
+            with st.container(border=True):
+                st.markdown(f"**{item['subject']}**  \n{', '.join(item['recipients'])}")
+                st.caption(f"{item['status'].upper()} · {'One time' if item['recurrence'] == 'none' else item['recurrence'].title()}"
+                           f" · next/last due {item['next_run_at']} UTC · last sent {item['last_sent_at'] or '-'} UTC")
+                if item["last_error"]:
+                    st.error(f"Attempt {item['attempts']}: {item['last_error']}")
+                a, b, c = st.columns(3)
+                if item["status"] in ("scheduled", "failed") and a.button("Send now", key=f"retry_{item['id']}"):
+                    attempt(lambda i=item: services.retry_mail_schedule(auth, i["id"]), "Queued for the next scheduler run.")
+                if item["status"] in ("scheduled", "failed") and b.button("Cancel", key=f"cancel_{item['id']}"):
+                    attempt(lambda i=item: services.cancel_mail_schedule(auth, i["id"]), "Schedule cancelled.")
+                with c.popover("History"):
+                    log = services.mail_schedule_log(auth, item["id"])
+                    if not log:
+                        st.write("No attempts yet.")
+                    for entry in log:
+                        st.write(f"{entry['attempted_at']} - {entry['outcome']}" + (f": {entry['error']}" if entry["error"] else ""))
+
+
 def audit_tab(auth: Auth) -> None:
     events = services.list_audit(auth)
     if not events:
@@ -435,7 +521,8 @@ def workspace(auth: Auth) -> None:
     m4.metric("New", stats["new"])
 
     sections: list[tuple[str, Callable[[Auth], None]]] = [
-        ("Leads", leads_tab), ("Contacts", contacts_tab), ("Companies", companies_tab), ("Insights", insights_tab)]
+        ("Leads", leads_tab), ("Contacts", contacts_tab), ("Companies", companies_tab), ("Insights", insights_tab),
+        ("Mail automation", mail_tab)]
     if auth.role == "crm_admin":
         sections.append(("Team", team_tab))
     if auth.role in ("crm_admin", "sales_manager"):

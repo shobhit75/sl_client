@@ -111,6 +111,50 @@ CREATE TABLE IF NOT EXISTS audit_events (
   occurred_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS audit_events_org_idx ON audit_events (organization_id, occurred_at DESC);
+
+-- Mail automation: per-user Gmail sender, scheduled/recurring mail, delivery history.
+CREATE TABLE IF NOT EXISTS mail_accounts (
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  smtp_email TEXT NOT NULL,
+  encrypted_app_password TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (organization_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS mail_schedules (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  owner_user_id TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  body TEXT NOT NULL,
+  recipients TEXT NOT NULL,
+  recurrence TEXT NOT NULL DEFAULT 'none' CHECK (recurrence IN ('none','daily','weekly','monthly','yearly')),
+  recurrence_ends_at TEXT,
+  anchor_at TEXT NOT NULL,
+  next_run_at TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'scheduled' CHECK (status IN ('scheduled','processing','completed','failed','cancelled')),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  last_sent_at TEXT,
+  locked_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS mail_schedules_due_idx ON mail_schedules (status, next_run_at);
+CREATE INDEX IF NOT EXISTS mail_schedules_org_idx ON mail_schedules (organization_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS mail_send_log (
+  id TEXT PRIMARY KEY,
+  schedule_id TEXT NOT NULL REFERENCES mail_schedules(id) ON DELETE CASCADE,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  outcome TEXT NOT NULL CHECK (outcome IN ('sent','failed')),
+  message_id TEXT,
+  error TEXT,
+  attempted_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS mail_send_log_schedule_idx ON mail_send_log (schedule_id, attempted_at DESC);
 """
 
 

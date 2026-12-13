@@ -30,6 +30,18 @@ Behavior preserved: every record is scoped to an organization; roles (`crm_admin
 
 Additions: lead/contact/company search, edit and delete (with confirmation), a team tab (admin adds members), and an audit log tab (admin/manager).
 
+## Mail automation
+
+The **Mail automation** tab schedules one-off or recurring (daily, weekly, monthly, yearly) email from a user's own Gmail account. Adapted from the standalone Gmail reminder app.
+
+- Each user connects a Gmail address and a Google app password (2-step verification required). Credentials are verified, then the password is stored AES-256-GCM encrypted; it is never shown again.
+- A background thread (started once per process, every 30 s) sends due mail. Rows are claimed with a compare-and-set update so overlapping runs never double-send. Recurring mail advances to the next future occurrence counted from the first send time (no month-end drift, no catch-up bursts after downtime).
+- Failures retry with backoff (2, 4, 8 ... minutes, max 60) up to `MAIL_MAX_ATTEMPTS` (default 5), then show as failed; users can re-queue or cancel. Every attempt is kept in a history list. Delivery is at-least-once.
+- Admins/managers see all schedules in the organization; others see their own. Support users cannot send. Changes are written to the audit log.
+- Messages are plain text; times are entered in a chosen time zone and stored in UTC.
+
+Configuration (environment variables or `.streamlit/secrets.toml`): `MAIL_ENCRYPTION_KEY` (required, 32 bytes as 64 hex characters or base64; generate with `python -c "import secrets; print(secrets.token_hex(32))"`), plus optional `MAIL_SCHEDULER_ENABLED`, `MAIL_SCHEDULER_INTERVAL_SECONDS`, `MAIL_MAX_ATTEMPTS`. Without a key the tab explains that mail is not configured. Keep the key in your secret manager, not in the repository; changing it invalidates stored app passwords. On hosts that sleep idle apps (for example Streamlit Community Cloud) the scheduler only runs while the app is awake.
+
 ## Not ported
 
 Opportunities, pipelines/stages, activities and Redis jobs exist in the original schema but have no routes or UI there either, so they are not included. Sessions use Streamlit session state (signing out or closing the tab ends them) rather than JWT cookies. SQLite suits a single instance; for multi-user hosting, point `db.py` at a managed database.

@@ -10,11 +10,13 @@ import json
 import re
 import sqlite3
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 import bcrypt
 
 import db
+import mailer
 from db import LEAD_STATUSES, ROLES, new_id, now, tx
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -566,3 +568,159 @@ def list_audit(auth: Auth, limit: int = 200) -> list[dict[str, Any]]:
             " WHERE a.organization_id = ? ORDER BY a.occurred_at DESC LIMIT ?",
             (auth.organization_id, max(1, min(limit, 1000)))).fetchall()
     return [dict(r) for r in rows]
+
+
+# --------------------------------------------------------------------------
+# Mail automation
+# --------------------------------------------------------------------------
+MAIL_SENDER_ROLES = ("crm_admin", "sales_manager", "sales_rep", "marketing")
+MAX_RECIPIENTS = 50
+
+
+def _can_manage_mail(auth: Auth, owner_user_id: str) -> bool:
+    return auth.role in ("crm_admin", "sales_manager") or auth.user_id == owner_user_id
+
+
+def _mail_row(row: sqlite3.Row) -> dict[str, Any]:
+    item = dict(row)
+    item["recipients"] = json.loads(item["recipients"])
+    return item
+
+
+def get_mail_account(auth: Auth) -> dict[str, Any]:
+    """Connection status for the current user. The app password is never returned."""
+    with tx() as conn:
+        row = conn.execute("SELECT smtp_email, updated_at FROM mail_accounts WHERE organization_id = ? AND user_id = ?",
+                           (auth.organization_id, auth.user_id)).fetchone()
+    return {"configured": mailer.is_configured(), "connected": row is not None,
+            "email": row["smtp_email"] if row else None, "updated_at": row["updated_at"] if row else None}
+
+
+def connect_mail_account(auth: Auth, *, email: str, app_password: str) -> None:
+    require_roles(auth, *MAIL_SENDER_ROLES)
+    if not mailer.is_configured():
+        raise ServiceError("MAIL_NOT_CONFIGURED", "Mail automation is not configured on this server.")
+    address = (_email(email) or "").lower()
+    if not address:
+        raise ServiceError("VALIDATION_ERROR", "Gmail address is required.")
+    password = re.sub(r"\s+", "", app_password or "")
+    if not 8 <= len(password) <= 64:
+        raise ServiceError("VALIDATION_ERROR", "Enter the 16-character Google app password.")
+    try:
+        mailer.make_transport(address, password).verify()
+    except Exception:
+        raise ServiceError("SMTP_REJECTED", "Gmail rejected these credentials. Use an app password "
+                                            "with 2-step verification enabled.") from None
+    stamp = now()
+    with tx() as conn:
+        conn.execute(
+            "INSERT INTO mail_accounts (organization_id, user_id, smtp_email, encrypted_app_password, created_at, updated_at)"
+            " VALUES (?,?,?,?,?,?) ON CONFLICT (organization_id, user_id) DO UPDATE SET"
+            " smtp_email = excluded.smtp_email, encrypted_app_password = excluded.encrypted_app_password,"
+            " updated_at = excluded.updated_at",
+            (auth.organization_id, auth.user_id, address, mailer.encrypt_secret(password), stamp, stamp))
+        _audit(conn, auth, "mail_account", auth.user_id, "mail_account.connected", {"email": address})
+
+
+def disconnect_mail_account(auth: Auth) -> None:
+    with tx() as conn:
+        conn.execute("DELETE FROM mail_accounts WHERE organization_id = ? AND user_id = ?",
+                     (auth.organization_id, auth.user_id))
+        _audit(conn, auth, "mail_account", auth.user_id, "mail_account.disconnected")
+
+
+def parse_recipients(value: str | list[str]) -> list[str]:
+    parts = re.split(r"[\s,;]+", value) if isinstance(value, str) else list(value)
+    seen: dict[str, None] = {}
+    for part in parts:
+        part = part.strip().lower()
+        if not part:
+            continue
+        if len(part) > 255 or not EMAIL_RE.match(part):
+            raise ServiceError("VALIDATION_ERROR", f"'{part}' is not a valid email address.")
+        seen[part] = None
+    if not seen:
+        raise ServiceError("VALIDATION_ERROR", "Add at least one recipient.")
+    if len(seen) > MAX_RECIPIENTS:
+        raise ServiceError("VALIDATION_ERROR", f"At most {MAX_RECIPIENTS} recipients are allowed.")
+    return list(seen)
+
+
+def create_mail_schedule(auth: Auth, *, subject: str, body: str, recipients: str | list[str],
+                         scheduled_at: datetime, recurrence: str = "none",
+                         recurrence_ends_at: datetime | None = None) -> str:
+    require_roles(auth, *MAIL_SENDER_ROLES)
+    subject = _clean(subject, max_len=255, required=True, label="Subject")  # type: ignore[assignment]
+    body = _clean(body, max_len=20_000, required=True, label="Message")  # type: ignore[assignment]
+    people = parse_recipients(recipients)
+    if recurrence not in mailer.RECURRENCES:
+        raise ServiceError("VALIDATION_ERROR", "Choose a valid recurrence.")
+    if scheduled_at.tzinfo is None:
+        raise ServiceError("VALIDATION_ERROR", "The send time needs a time zone.")
+    if recurrence_ends_at is not None:
+        if recurrence == "none":
+            raise ServiceError("VALIDATION_ERROR", "An end date needs a recurrence.")
+        if recurrence_ends_at <= scheduled_at:
+            raise ServiceError("VALIDATION_ERROR", "The end date must be after the first send.")
+    with tx() as conn:
+        if conn.execute("SELECT 1 FROM mail_accounts WHERE organization_id = ? AND user_id = ?",
+                        (auth.organization_id, auth.user_id)).fetchone() is None:
+            raise ServiceError("NO_MAIL_ACCOUNT", "Connect your Gmail account before scheduling mail.")
+        schedule_id, stamp, first = new_id(), now(), mailer.iso(scheduled_at)
+        conn.execute(
+            "INSERT INTO mail_schedules (id, organization_id, owner_user_id, subject, body, recipients, recurrence,"
+            " recurrence_ends_at, anchor_at, next_run_at, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (schedule_id, auth.organization_id, auth.user_id, subject, body, json.dumps(people), recurrence,
+             mailer.iso(recurrence_ends_at) if recurrence_ends_at else None, first, first, stamp, stamp))
+        _audit(conn, auth, "mail_schedule", schedule_id, "mail_schedule.created",
+               {"recurrence": recurrence, "recipient_count": len(people)})
+    return schedule_id
+
+
+def list_mail_schedules(auth: Auth) -> list[dict[str, Any]]:
+    """Admins and managers see the whole organization; everyone else sees their own schedules."""
+    sql = "SELECT * FROM mail_schedules WHERE organization_id = ?"
+    params: list[Any] = [auth.organization_id]
+    if auth.role not in ("crm_admin", "sales_manager"):
+        sql += " AND owner_user_id = ?"
+        params.append(auth.user_id)
+    with tx() as conn:
+        return [_mail_row(r) for r in conn.execute(sql + " ORDER BY created_at DESC LIMIT 200", params)]
+
+
+def _owned_schedule(conn: sqlite3.Connection, auth: Auth, schedule_id: str) -> sqlite3.Row:
+    row = conn.execute("SELECT * FROM mail_schedules WHERE id = ? AND organization_id = ?",
+                       (schedule_id, auth.organization_id)).fetchone()
+    if row is None or not _can_manage_mail(auth, row["owner_user_id"]):
+        raise ServiceError("SCHEDULE_NOT_FOUND", "Schedule was not found.")
+    return row
+
+
+def cancel_mail_schedule(auth: Auth, schedule_id: str) -> None:
+    with tx() as conn:
+        _owned_schedule(conn, auth, schedule_id)
+        cur = conn.execute("UPDATE mail_schedules SET status = 'cancelled', locked_at = NULL, updated_at = ?"
+                           " WHERE id = ? AND status IN ('scheduled','processing','failed')", (now(), schedule_id))
+        if cur.rowcount == 0:
+            raise ServiceError("NOT_CANCELLABLE", "This schedule has already finished.")
+        _audit(conn, auth, "mail_schedule", schedule_id, "mail_schedule.cancelled")
+
+
+def retry_mail_schedule(auth: Auth, schedule_id: str) -> None:
+    """Re-queue a failed or pending schedule so the next scheduler tick sends it."""
+    with tx() as conn:
+        _owned_schedule(conn, auth, schedule_id)
+        cur = conn.execute("UPDATE mail_schedules SET status = 'scheduled', attempts = 0, next_run_at = ?, updated_at = ?"
+                           " WHERE id = ? AND status IN ('scheduled','failed')",
+                           (mailer.iso(datetime.now(timezone.utc)), now(), schedule_id))
+        if cur.rowcount == 0:
+            raise ServiceError("NOT_RETRYABLE", "Only pending or failed schedules can be retried.")
+        _audit(conn, auth, "mail_schedule", schedule_id, "mail_schedule.retried")
+
+
+def mail_schedule_log(auth: Auth, schedule_id: str) -> list[dict[str, Any]]:
+    with tx() as conn:
+        _owned_schedule(conn, auth, schedule_id)
+        return [dict(r) for r in conn.execute(
+            "SELECT outcome, message_id, error, attempted_at FROM mail_send_log WHERE schedule_id = ?"
+            " ORDER BY attempted_at DESC LIMIT 50", (schedule_id,))]
